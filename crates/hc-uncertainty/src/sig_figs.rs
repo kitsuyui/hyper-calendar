@@ -391,8 +391,8 @@ impl Decimal {
     /// everywhere, at some 20 KB of code in a WebAssembly build.)
     fn to_f64(self) -> f64 {
         let mut mantissa = 0.0f64;
-        for place in 0..self.len {
-            mantissa = mantissa * 10.0 + f64::from(self.digits[place]);
+        for &digit in &self.digits[..self.len] {
+            mantissa = mantissa * 10.0 + f64::from(digit);
         }
         let scale = self.exponent - (self.len as i32 - 1);
         let value = if scale >= 0 {
