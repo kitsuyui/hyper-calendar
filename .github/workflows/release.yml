@@ -37,8 +37,12 @@ jobs:
           python3 scripts/release/plan.py "$RELEASE_TAG"
       - name: Test workspace
         run: cargo test --workspace --all-features --locked
+      # Without --no-verify, the dry run tries to compile each crate against the
+      # registry copies of its workspace dependencies, which do not exist until
+      # the first upload, and stops with "no hash listed for" the first of them.
+      # The workspace tests above have already compiled every crate from source.
       - name: Check workspace publication
-        run: cargo publish --workspace --dry-run --locked
+        run: cargo publish --workspace --dry-run --no-verify --locked
       - name: Publish workspace
         if: inputs.publish
         env:
