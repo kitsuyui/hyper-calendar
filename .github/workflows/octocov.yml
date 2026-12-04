@@ -34,7 +34,7 @@ jobs:
       # sweeps' own threads are kept to one for the same reason
       # (`hc_core::sweep::INSTRUMENTED`).
       - run: |
-          cargo install cargo-llvm-cov --version 0.8.5 --locked || true
+          cargo install cargo-llvm-cov --version 0.9.3 --locked || true
           cargo llvm-cov --workspace --all-features --lcov --output-path coverage.lcov -- --test-threads=1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
