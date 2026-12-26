@@ -43,7 +43,7 @@ fn names_locale(context: &FormatContext<'_>) -> Locale {
         .unwrap_or_else(hc_i18n::names::english)
 }
 
-fn zone_formats(locale: Option<&Locale>) -> ZoneFormats {
+pub(super) fn zone_formats(locale: Option<&Locale>) -> ZoneFormats {
     locale.map_or_else(zone_names::root_formats, zone_names::formats)
 }
 

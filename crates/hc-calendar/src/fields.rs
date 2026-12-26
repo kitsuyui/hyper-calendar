@@ -197,6 +197,25 @@ pub struct DateFields {
     ///
     /// The opposite case, a day number that is *skipped*, needs no
     /// representation: a date that does not exist is simply an error.
+    ///
+    /// # On a calendar without repeated days
+    ///
+    /// A calendar that never repeats a day number has no such day, and
+    /// [`crate::DynCalendar::fields_to_fixed`] refuses the flag there with
+    /// [`crate::CalendarError::DayOutOfRange`], as a leap *month* the
+    /// calendar does not have is refused: through [`crate::DynAdapter`],
+    /// and so through a registry, the Gregorian calendar has no day for
+    /// `DateFields::ymd(2026, 3, 15).as_leap_day()`. A refusal the calendar
+    /// gives for the same fields without the flag is reported unchanged.
+    ///
+    /// # Known limitation
+    ///
+    /// The refusal is the adapter's. Called directly, the
+    /// [`crate::Calendar::from_fields`] of most such calendars does not
+    /// yet look at `leap_day` and returns the ordinary day; the Gregorian
+    /// calendar is the first to refuse the flag itself. Do not rely on the
+    /// flag being ignored: the others are planned to refuse it too, as
+    /// they already refuse [`Month::leap`].
     pub leap_day: bool,
     /// Calendar-specific fields.
     pub extra: ExtraFields,
