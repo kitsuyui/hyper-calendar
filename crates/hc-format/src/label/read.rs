@@ -1975,6 +1975,18 @@ impl<'a> Reader<'a> {
             if read.year_omitted || !self.chosen(fields, read) {
                 return;
             }
+            // Nor the repetition of a day that the reader only supposed:
+            // a text that does not name the leap day is tried as it too,
+            // and where the day it writes exists, the calendar's having no
+            // second one says nothing against the text. A calendar that
+            // never repeats a day refuses every such supposition.
+            if fields.leap_day && !read.leap_day {
+                let mut written = *fields;
+                written.leap_day = false;
+                if self.to_fixed(&written).is_ok() {
+                    return;
+                }
+            }
             // A day or month the template has and the text left empty,
             // which the calendar needs: *September 28* read as September of
             // the year 28. It yields to a reading of the same text that

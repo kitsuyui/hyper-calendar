@@ -242,8 +242,11 @@ parsed gives am or pm where its period lies wholly on one side of noon.
 
 The numeric fields are written in the locale's default numbering system
 where it is positional (`d MMMM y` is *٢١ سبتمبر ٢٠٢٦* in `ar-EG`, as ICU
-writes it) and read back in it or in Latin digits; `O` and `Z` still read
-Latin digits only. `w`, `Y` and `W` count weeks by the locale's week rule,
+writes it) and read back in it or in Latin digits; `O` and `ZZZZ` read the
+localized GMT format back in the locale's own words, signs and digits
+(*غرينتش+١* in `ar-EG`, *UTC−03:30* in `fr`) as well as the Latin
+`GMT+09:00`; there, and after a `GMT` or `UTC` prefix in any `O` or `Z`
+field, `-` and U+2212 MINUS SIGN are read alike as a negative sign. `w`, `Y` and `W` count weeks by the locale's week rule,
 `hc_i18n::week::for_locale` (an `hc_calendar::week::WeekRule`): its first day of the week (`-u-fw-` first) and CLDR
 48's `minDays` for its region, so 1 January 2021 is *2021-W1* in `en-US` and
 *2020-W53* in `de`, ISO 8601's Monday and four days being the rule with no

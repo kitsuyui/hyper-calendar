@@ -524,9 +524,32 @@ impl<C: Calendar> DynCalendar for DynAdapter<C> {
         self.inner.meta()
     }
 
+    /// Refuses [`DateFields::leap_day`] on a calendar that has no repeated
+    /// day, with [`CalendarError::DayOutOfRange`]: the error a calendar that
+    /// has them gives for a repetition that does not exist.
+    ///
+    /// A calendar that repeats a day number carries the flag through its
+    /// own date and writes it back in [`Calendar::to_fields`]; one that
+    /// never does reads the fields without looking at it. So a date that
+    /// converts is written back as fields, and a flag that did not survive
+    /// names a day the calendar does not have.
+    ///
+    /// The calendar's own refusals come first and are unchanged: the check
+    /// runs only on fields that set the flag and that the calendar would
+    /// otherwise have converted, and a date the calendar cannot write back
+    /// as fields is not refused for that.
     fn fields_to_fixed(&self, fields: &DateFields) -> CalendarResult<Rd> {
         let date = self.inner.from_fields(fields)?;
-        self.inner.to_fixed(date)
+        let fixed = self.inner.to_fixed(date)?;
+        if fields.leap_day
+            && self
+                .inner
+                .to_fields(date)
+                .is_ok_and(|written| !written.leap_day)
+        {
+            return Err(CalendarError::DayOutOfRange);
+        }
+        Ok(fixed)
     }
 
     fn fixed_to_fields(&self, rd: Rd) -> CalendarResult<DateFields> {
@@ -812,6 +835,148 @@ mod tests {
         assert_eq!(
             dynamic.days_in_year(7),
             Err(CalendarError::UnsupportedField("year"))
+        );
+    }
+
+    /// [`Decimal`] with its tenth day repeated in every month, and a tenth
+    /// month it cannot write back as fields: the two things the adapter's
+    /// leap-day check has to leave alone.
+    #[derive(Debug, Clone, Copy)]
+    struct Repeating;
+
+    impl Calendar for Repeating {
+        type Date = (i64, u8, u8, bool);
+
+        fn cycles(&self) -> &'static [CycleShape] {
+            Decimal.cycles()
+        }
+
+        fn is_leap_year(&self, _year: i64) -> CalendarResult<bool> {
+            Ok(false)
+        }
+
+        fn meta(&self) -> CalendarMeta {
+            CalendarMeta {
+                id: CalendarId("test-repeating"),
+                english_name: "Repeating test calendar",
+                ..Decimal.meta()
+            }
+        }
+
+        fn to_fixed(&self, date: Self::Date) -> CalendarResult<Rd> {
+            let (year, month, day, repeated) = date;
+            if repeated && day != 10 {
+                return Err(CalendarError::DayOutOfRange);
+            }
+            let Rd(ordinary) = Decimal.to_fixed((year, month, day))?;
+            // Eleven days to a month, the eleventh the tenth again.
+            let month_start = year * 110 + (month as i64 - 1) * 11;
+            Ok(Rd(month_start + ordinary % 10 + i64::from(repeated)))
+        }
+
+        fn from_fixed(&self, rd: Rd) -> CalendarResult<Self::Date> {
+            let year = rd.0.div_euclid(110);
+            let within = rd.0.rem_euclid(110);
+            let (month, day) = ((within / 11) as u8 + 1, (within % 11) as u8 + 1);
+            Ok(if day == 11 {
+                (year, month, 10, true)
+            } else {
+                (year, month, day, false)
+            })
+        }
+
+        fn to_fields(&self, date: Self::Date) -> CalendarResult<DateFields> {
+            let (year, month, day, repeated) = date;
+            if month == 10 {
+                return Err(CalendarError::UnsupportedField("month"));
+            }
+            let mut fields = DateFields::ymd(year, month, day);
+            fields.leap_day = repeated;
+            Ok(fields)
+        }
+
+        fn from_fields(&self, fields: &DateFields) -> CalendarResult<Self::Date> {
+            Ok((
+                fields.year,
+                fields.require_month()?.ordinal,
+                fields.require_day()?,
+                fields.leap_day,
+            ))
+        }
+    }
+
+    #[test]
+    fn a_leap_day_is_refused_by_a_calendar_that_has_none() {
+        // `Decimal` reads fields without looking at the flag, as most
+        // calendars do. Read directly it still takes the ordinary day; the
+        // adapter is where the flag is refused.
+        let ordinary = DateFields::ymd(1, 3, 4);
+        let repeated = ordinary.as_leap_day();
+        assert_eq!(Decimal.from_fields(&repeated), Ok((1, 3, 4)));
+        let dynamic = DynAdapter::new(Decimal);
+        assert_eq!(dynamic.fields_to_fixed(&ordinary), Ok(Rd(123)));
+        assert_eq!(
+            dynamic.fields_to_fixed(&repeated),
+            Err(CalendarError::DayOutOfRange)
+        );
+        // The calendar's own refusal comes first, and is the one reported.
+        assert_eq!(
+            dynamic.fields_to_fixed(&DateFields::ymd(1, 11, 4).as_leap_day()),
+            Err(CalendarError::MonthOutOfRange)
+        );
+        assert_eq!(
+            dynamic.fields_to_fixed(&DateFields::new(1).as_leap_day()),
+            Err(CalendarError::MissingField("month"))
+        );
+        // A calendar without months or days has no day to repeat either.
+        assert_eq!(
+            DynAdapter::new(Count).fields_to_fixed(&DateFields::new(7)),
+            Ok(Rd(7))
+        );
+        assert_eq!(
+            DynAdapter::new(Count).fields_to_fixed(&DateFields::new(7).as_leap_day()),
+            Err(CalendarError::DayOutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_leap_day_is_kept_by_a_calendar_that_has_them() {
+        let dynamic = DynAdapter::new(Repeating);
+        // Every day converts to fields and back to itself, the repeated
+        // tenth with the flag set and through the same path as before.
+        let mut repeated_days = 0;
+        for rd in 0..1_100i64 {
+            // The tenth month is the one this calendar cannot write.
+            if rd % 110 / 11 == 9 {
+                assert!(dynamic.fixed_to_fields(Rd(rd)).is_err(), "rd {rd}");
+                continue;
+            }
+            let fields = dynamic.fixed_to_fields(Rd(rd)).unwrap();
+            assert_eq!(fields.leap_day, rd % 11 == 10, "rd {rd}");
+            assert_eq!(dynamic.fields_to_fixed(&fields), Ok(Rd(rd)), "rd {rd}");
+            repeated_days += u32::from(fields.leap_day);
+        }
+        // Ten years of nine writable months, one repeated day in each.
+        assert_eq!(repeated_days, 90);
+        // A repetition the calendar does not have is its own refusal.
+        assert_eq!(
+            dynamic.fields_to_fixed(&DateFields::ymd(1, 3, 4).as_leap_day()),
+            Err(CalendarError::DayOutOfRange)
+        );
+        // A date the calendar cannot write back as fields is not refused
+        // for that: the check has nothing to compare, and the conversion
+        // stands, as it did before the check.
+        assert_eq!(
+            Repeating.to_fields((1, 10, 10, true)),
+            Err(CalendarError::UnsupportedField("month"))
+        );
+        assert_eq!(
+            dynamic.fields_to_fixed(&DateFields::ymd(1, 10, 10)),
+            Ok(Rd(218))
+        );
+        assert_eq!(
+            dynamic.fields_to_fixed(&DateFields::ymd(1, 10, 10).as_leap_day()),
+            Ok(Rd(219))
         );
     }
 

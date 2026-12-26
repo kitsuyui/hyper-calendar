@@ -259,7 +259,15 @@ impl Calendar for GregorianCalendar {
         if month.leap {
             return Err(CalendarError::MonthOutOfRange);
         }
-        GregorianDate::new(fields.year, month.ordinal, fields.require_day()?)
+        let date = GregorianDate::new(fields.year, month.ordinal, fields.require_day()?)?;
+        // No day number is ever repeated, 29 February included, so fields
+        // that mark one name a day this calendar lacks. Checked last, so
+        // that fields refused without the flag are refused the same way
+        // with it.
+        if fields.leap_day {
+            return Err(CalendarError::DayOutOfRange);
+        }
+        Ok(date)
     }
 }
 

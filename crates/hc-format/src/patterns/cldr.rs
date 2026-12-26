@@ -62,8 +62,13 @@
 //!   unique: `CST` is three different zones. Parsing consumes such a field
 //!   and leaves the zone unstated unless RFC 5322 assigns the name an
 //!   offset.
-//! * Not carried: `O` and `Z` read an offset in Latin digits only, though `O`
-//!   writes the locale's. Not yet done.
+//! * `Z`, `ZZ`, `ZZZ` and the `X` and `x` fields read an offset in Latin
+//!   digits only, as they write it. `O`…`OOOO` and `ZZZZ`, the localized GMT
+//!   format, are read in the locale's words, signs and digits as they are
+//!   written, and in the Latin `GMT+09:00` form besides. A negative sign is
+//!   read as `-` or as U+2212 MINUS SIGN, whichever the locale writes, and
+//!   so is one after a Latin `GMT` or `UTC` prefix in every `O` and `Z`
+//!   field.
 //! * `B` fixes no hour when parsing: a period that lies wholly before or
 //!   after noon gives am or pm, and one that spans midnight gives neither.
 
@@ -769,7 +774,9 @@ fn read_field(
         'A' => {
             number(scanner, digits, 9, "milliseconds")?;
         }
-        'X' | 'x' | 'Z' | 'O' => fields.zone = Some(read_zone(scanner, letter)?),
+        'X' | 'x' | 'Z' | 'O' => {
+            fields.zone = Some(read_zone(scanner, letter, count, locale, digits)?);
+        }
         'z' | 'v' | 'V' => fields.zone = read_tolerant_zone(scanner),
         other => return Err(scanner.error(ErrorKind::UnsupportedPatternField(other))),
     }
@@ -839,20 +846,223 @@ fn bounded(
     Ok(value)
 }
 
-fn read_zone(scanner: &mut Scanner<'_>, letter: char) -> ParseResult<ZoneInfo> {
+/// An offset field. `O`…`OOOO` and `ZZZZ`, the localized GMT format, are
+/// read first in the locale's own form, as [`zone::write_localized_gmt`]
+/// writes them; every offset field then accepts the Latin form, a `GMT` or
+/// `UTC` prefix before an ISO 8601 offset, as it always has.
+fn read_zone(
+    scanner: &mut Scanner<'_>,
+    letter: char,
+    count: usize,
+    locale: Option<&Locale>,
+    digits: &[char; 10],
+) -> ParseResult<ZoneInfo> {
+    if (letter == 'O' || (letter == 'Z' && count == 4))
+        && let Some(zone) = read_localized_gmt(scanner, locale, digits)
+    {
+        return Ok(zone);
+    }
     if matches!(letter, 'O' | 'Z') {
-        // The localised GMT format writes the prefix before the offset.
+        // The localised GMT format writes the prefix before the offset. A
+        // prefix is the zero offset only where no sign follows it: `UTC−03:30`
+        // is three and a half hours behind, not `UTC` and stray text.
         for prefix in ["GMT", "UTC"] {
             if starts_with_ignore_case(scanner.rest(), prefix) {
-                scanner.advance(prefix.len());
-                if !matches!(scanner.peek(), Some(b'+' | b'-')) {
+                let next = &scanner.rest()[prefix.len()..];
+                if next.starts_with(MINUS_SIGN.as_bytes()) {
+                    let mut trial = scanner.clone();
+                    trial.advance(prefix.len());
+                    let zone = read_minus_sign_offset(&mut trial)?;
+                    *scanner = trial;
+                    return Ok(zone);
+                }
+                if !matches!(next.first(), Some(b'+' | b'-')) {
+                    scanner.advance(prefix.len());
                     return Ok(ZoneInfo::Zulu);
                 }
+                scanner.advance(prefix.len());
                 break;
             }
         }
     }
     read_offset(scanner)
+}
+
+/// U+2212 MINUS SIGN, which CLDR's `hourFormat` writes for a negative
+/// offset in some locales (`fr.xml`'s *+HH:mm;−HH:mm*) where others write
+/// `-`.
+const MINUS_SIGN: &str = "\u{2212}";
+
+/// An ISO 8601 offset signed with U+2212 rather than `-`, read exactly as
+/// [`read_offset`] reads the same offset signed with `-`. On an error the
+/// scanner is left where it was and the error points into the input as given.
+fn read_minus_sign_offset(scanner: &mut Scanner<'_>) -> ParseResult<ZoneInfo> {
+    let start = scanner.pos();
+    let body = &scanner.rest()[MINUS_SIGN.len()..];
+    // `-` and at most `hh:mm:ss`, the longest offset the reader takes, then
+    // a space standing in for whatever text follows, so that the reader
+    // stops there and reports it as it would after `-`.
+    let mut latin = [b'-'; 10];
+    let copied = body
+        .iter()
+        .take(8)
+        .take_while(|byte| byte.is_ascii_digit() || **byte == b':')
+        .count();
+    latin[1..=copied].copy_from_slice(&body[..copied]);
+    let mut length = 1 + copied;
+    if body.len() > copied {
+        latin[length] = b' ';
+        length += 1;
+    }
+    // Only ASCII bytes were copied, so this never falls back to the bare sign.
+    let mut inner = Scanner::new(core::str::from_utf8(&latin[..length]).unwrap_or("-"));
+    // Position 0 of `inner` is the sign; past it, positions lie
+    // `MINUS_SIGN.len() - 1` bytes further on in the input.
+    let shift = |at: usize| {
+        if at == 0 {
+            start
+        } else {
+            start + at + MINUS_SIGN.len() - 1
+        }
+    };
+    match read_offset(&mut inner) {
+        Ok(zone) => {
+            scanner.advance(shift(inner.pos()) - start);
+            Ok(zone)
+        }
+        Err(error) => Err(Scanner::error_at(error.kind(), shift(error.offset()))),
+    }
+}
+
+/// How many bytes at the start of `rest` match `text`, with `-` and U+2212
+/// taken as the same sign either way; `None` where they do not match.
+fn match_either_minus(rest: &[u8], text: &str) -> Option<usize> {
+    let mut at = 0;
+    for expected in text.chars() {
+        let tail = rest.get(at..)?;
+        let mut buffer = [0u8; 4];
+        let encoded = expected.encode_utf8(&mut buffer).as_bytes();
+        if tail.starts_with(encoded) {
+            at += encoded.len();
+        } else if !matches!(expected, '-' | '\u{2212}') {
+            return None;
+        } else if tail.first() == Some(&b'-') {
+            at += 1;
+        } else if tail.starts_with(MINUS_SIGN.as_bytes()) {
+            at += MINUS_SIGN.len();
+        } else {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// The localized GMT format of `locale` (`root.xml`'s with none): its
+/// `gmtFormat` around an offset in its `hourFormat`, or its `gmtZeroFormat`
+/// for a zero offset, the digits the locale's or Latin ones. This reads
+/// what [`zone::write_localized_gmt`] writes, in the short and the long
+/// form: *غرينتش+١* in `ar-EG`, *UTC−03:30* in `fr`. `None`, with nothing
+/// consumed, where the text is not in that form.
+///
+/// The zero format is not taken where a sign follows it, so that `GMT+9`
+/// in a locale whose own offsets are written otherwise falls through to
+/// the Latin reading rather than stop at `GMT`.
+fn read_localized_gmt(
+    scanner: &mut Scanner<'_>,
+    locale: Option<&Locale>,
+    digits: &[char; 10],
+) -> Option<ZoneInfo> {
+    let formats = zone::zone_formats(locale);
+    let (before, after) = formats.gmt.split_once("{0}").unwrap_or((formats.gmt, ""));
+    if starts_with_ignore_case(scanner.rest(), before) {
+        let (positive, negative) = formats
+            .hour
+            .split_once(';')
+            .unwrap_or((formats.hour, formats.hour));
+        for (pattern, sign) in [(positive, 1), (negative, -1)] {
+            let mut trial = scanner.clone();
+            trial.advance(before.len());
+            let Some(seconds) = read_hour_format(&mut trial, pattern, digits) else {
+                continue;
+            };
+            if !starts_with_ignore_case(trial.rest(), after) {
+                continue;
+            }
+            trial.advance(after.len());
+            let offset = UtcOffset::from_seconds(sign * seconds).ok()?;
+            *scanner = trial;
+            return Some(ZoneInfo::Offset(offset));
+        }
+    }
+    let zero = formats.gmt_zero;
+    if !zero.is_empty() && starts_with_ignore_case(scanner.rest(), zero) {
+        let next = &scanner.rest()[zero.len()..];
+        let signed = matches!(next.first(), Some(b'+' | b'-')) || next.starts_with("−".as_bytes());
+        if !signed {
+            scanner.advance(zero.len());
+            return Some(ZoneInfo::Zulu);
+        }
+    }
+    None
+}
+
+/// One side of an `hourFormat`, `+HH:mm` or `-HH:mm`, as
+/// `zone::write_hour_format` writes it: the text before the hours, one or
+/// two digits of hours, then the minutes and the seconds, each two digits
+/// after the pattern's separator, where they are written, and the text after
+/// the minutes. Where the separator is empty (`am`'s `+HHmm`), the digits run
+/// together and their count tells the fields apart: one or two are hours,
+/// three or four hours and minutes, five or six hours, minutes and seconds.
+/// The text before the hours matches with `-` and U+2212 as the same sign.
+/// The magnitude in seconds, or `None` where the text does not match.
+fn read_hour_format(scanner: &mut Scanner<'_>, pattern: &str, digits: &[char; 10]) -> Option<i32> {
+    let hours_at = pattern.find('H')?;
+    let hours_end = pattern[hours_at..]
+        .find(|c| c != 'H')
+        .map_or(pattern.len(), |end| hours_at + end);
+    let minutes_at = pattern[hours_end..]
+        .find("mm")
+        .map_or(pattern.len(), |at| hours_end + at);
+    let separator = &pattern[hours_end..minutes_at];
+    let suffix = pattern.get(minutes_at + 2..).unwrap_or("");
+    // A text typed by hand may sign the offset with `-` where the locale
+    // writes U+2212, or the other way round.
+    let prefix = match_either_minus(scanner.rest(), &pattern[..hours_at])?;
+    scanner.advance(prefix);
+    let (hours, minutes, seconds) = if separator.is_empty() {
+        let (run, places) = digit_run(scanner, digits, 6);
+        match places {
+            1 | 2 => (run, 0, 0),
+            3 | 4 => (run / 100, run % 100, 0),
+            5 | 6 => (run / 10_000, run / 100 % 100, run % 100),
+            _ => return None,
+        }
+    } else {
+        let (hours, places) = digit_run(scanner, digits, 2);
+        if places == 0 {
+            return None;
+        }
+        let mut parts = [0u64; 2];
+        for part in &mut parts {
+            if !scanner.rest().starts_with(separator.as_bytes()) {
+                break;
+            }
+            let mut trial = scanner.clone();
+            trial.advance(separator.len());
+            let (value, places) = digit_run(&mut trial, digits, 2);
+            if places != 2 {
+                break;
+            }
+            *part = value;
+            *scanner = trial;
+        }
+        (hours, parts[0], parts[1])
+    };
+    if minutes >= 60 || seconds >= 60 || !scanner.rest().starts_with(suffix.as_bytes()) {
+        return None;
+    }
+    scanner.advance(suffix.len());
+    i32::try_from(hours * 3_600 + minutes * 60 + seconds).ok()
 }
 
 /// Consume a zone name and resolve it only when RFC 5322 assigns it an
@@ -1617,6 +1827,152 @@ mod tests {
     fn the_localised_gmt_format_parses_back() {
         let parsed = parse("OOOO", "GMT+09:00").unwrap();
         assert_eq!(parsed.zone.unwrap().offset().unwrap().seconds(), 9 * 3_600);
+    }
+
+    /// The localized GMT format is read back in the locale's own form.
+    /// The texts are the ones the tests above take from CLDR 48: `ar.xml`'s
+    /// `gmtFormat` *غرينتش{0}* and `gmtZeroFormat` *غرينتش* with `ar-EG`'s
+    /// Arabic-Indic digits, and `fr.xml`'s *UTC{0}* with its hour format
+    /// *+HH:mm;−HH:mm*, whose negative sign is U+2212. Latin digits and the
+    /// Latin `GMT` form are still read in those locales.
+    #[test]
+    fn the_localized_gmt_format_is_read_in_the_locales_form() {
+        let egyptian = Locale::parse("ar-EG").unwrap();
+        let french = Locale::parse("fr").unwrap();
+        let offset = |seconds| Some(ZoneInfo::Offset(UtcOffset::from_seconds(seconds).unwrap()));
+        for (locale, pattern, text, expected) in [
+            (&egyptian, "O", "غرينتش+١", offset(3_600)),
+            (&egyptian, "OOOO", "غرينتش+٠٩:٠٠", offset(9 * 3_600)),
+            (
+                &egyptian,
+                "OOOO",
+                "غرينتش-٠٣:٣٠",
+                offset(-(3 * 3_600 + 1_800)),
+            ),
+            (&egyptian, "O", "غرينتش+1", offset(3_600)),
+            (&egyptian, "O", "غرينتش", Some(ZoneInfo::Zulu)),
+            (&egyptian, "OOOO", "GMT+09:00", offset(9 * 3_600)),
+            (&french, "O", "UTC−3:30", offset(-(3 * 3_600 + 1_800))),
+            (&french, "ZZZZ", "UTC−03:30", offset(-(3 * 3_600 + 1_800))),
+            (&french, "OOOO", "UTC+05:45", offset(5 * 3_600 + 2_700)),
+            (&french, "O", "UTC", Some(ZoneInfo::Zulu)),
+        ] {
+            let parsed = parse_with_locale(pattern, text, Some(locale)).unwrap();
+            assert_eq!(parsed.zone, expected, "{pattern} {text}");
+        }
+        // A sign with no digits, minutes past 59 and a missing separator are
+        // refused rather than read in part.
+        for (locale, pattern, text) in [
+            (&egyptian, "O", "غرينتش+"),
+            (&french, "OOOO", "UTC−03:75"),
+            (&french, "O", "UTC−"),
+            (&egyptian, "OOOO", "GMT+9:75"),
+        ] {
+            assert!(
+                parse_with_locale(pattern, text, Some(locale)).is_err(),
+                "{pattern} {text}"
+            );
+        }
+    }
+
+    /// U+2212 MINUS SIGN, which `fr.xml`'s hour format *+HH:mm;−HH:mm*
+    /// writes, is a sign wherever `-` is: after the Latin `GMT` or `UTC`
+    /// prefix it is never read as the zero offset with text left over, and
+    /// either sign is taken for the other in a locale's own hour format.
+    /// An offset that cannot be read is refused at the byte that is wrong,
+    /// with nothing consumed.
+    #[test]
+    fn a_minus_sign_is_a_sign_after_any_prefix() {
+        let french = Locale::parse("fr").unwrap();
+        let offset = |seconds| Some(ZoneInfo::Offset(UtcOffset::from_seconds(seconds).unwrap()));
+        let three_and_a_half = -(3 * 3_600 + 1_800);
+        for (locale, pattern, text, expected) in [
+            (None, "O", "GMT−5", offset(-5 * 3_600)),
+            (None, "OOOO", "GMT−05:00", offset(-5 * 3_600)),
+            (None, "OOOO", "UTC−03:30", offset(three_and_a_half)),
+            (None, "ZZZZ", "utc−03:30", offset(three_and_a_half)),
+            (None, "Z", "UTC−0330", offset(three_and_a_half)),
+            (Some(&french), "Z", "UTC−03:30", offset(three_and_a_half)),
+            (Some(&french), "OOOO", "UTC-03:30", offset(three_and_a_half)),
+            (Some(&french), "O", "UTC-3:30", offset(three_and_a_half)),
+        ] {
+            let parsed = parse_with_locale(pattern, text, locale).unwrap();
+            assert_eq!(parsed.zone, expected, "{pattern} {text}");
+        }
+        // Each refused where its ASCII-signed twin is, at the same byte.
+        for (locale, pattern, text, at) in [
+            (None, "OOOO", "UTC−3:30", 7),
+            (None, "O", "UTC−", 6),
+            (None, "Z", "UTC−03:3x", 10),
+            (Some(&french), "Z", "UTC−03:75", 9),
+        ] {
+            let error = parse_with_locale(pattern, text, locale).unwrap_err();
+            assert_eq!(error.offset(), at, "{pattern} {text}");
+        }
+        let latin = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+        let mut scanner = Scanner::new("UTC−3:30");
+        assert!(read_zone(&mut scanner, 'O', 4, None, &latin).is_err());
+        assert_eq!(scanner.pos(), 0);
+    }
+
+    /// Every offset the localized GMT format writes, in the short and the
+    /// long form, reads back as itself, in the locales whose CLDR 48
+    /// `hourFormat` differs from `root.xml`'s: `fa`'s left-to-right mark and
+    /// minus sign, `he`'s mark after the negative offset, `id`'s full stop,
+    /// `am`'s digits run together, `cs`'s one-digit hours; and in the
+    /// locales with digits of their own and with none.
+    #[test]
+    fn the_localized_gmt_format_round_trips_in_every_shape() {
+        let tags = [
+            None,
+            Some("en"),
+            Some("fr"),
+            Some("de"),
+            Some("ja"),
+            Some("ar"),
+            Some("ar-EG"),
+            Some("fa"),
+            Some("he"),
+            Some("id"),
+            Some("am"),
+            Some("cs"),
+            Some("bn"),
+            Some("mr"),
+            Some("ne"),
+        ];
+        let offsets = [
+            0,
+            3_600,
+            9 * 3_600,
+            14 * 3_600,
+            -12 * 3_600,
+            5 * 3_600 + 1_800,
+            5 * 3_600 + 2_700,
+            -(3 * 3_600 + 1_800),
+            10 * 3_600 + 1_800,
+            -(7 * 3_600 + 52 * 60 + 58),
+            19 * 60 + 32,
+        ];
+        for tag in tags {
+            let locale = tag.map(|tag| Locale::parse(tag).unwrap());
+            for seconds in offsets {
+                let offset = UtcOffset::from_seconds(seconds).unwrap();
+                let mut context = context().with_zone(ZoneInfo::Offset(offset));
+                if let Some(locale) = locale.as_ref() {
+                    context = context.with_locale(locale);
+                }
+                let expected = if offset.is_utc() {
+                    ZoneInfo::Zulu
+                } else {
+                    ZoneInfo::Offset(offset)
+                };
+                for pattern in ["O", "OOOO", "ZZZZ"] {
+                    let text = render_in(pattern, &context);
+                    let parsed = parse_with_locale(pattern, &text, locale.as_ref()).unwrap();
+                    assert_eq!(parsed.zone, Some(expected), "{tag:?} {pattern} {text}");
+                }
+            }
+        }
     }
 
     #[test]
