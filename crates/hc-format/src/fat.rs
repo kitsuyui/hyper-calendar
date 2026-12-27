@@ -234,4 +234,35 @@ mod tests {
         }
         assert_eq!(count, 46_751);
     }
+
+    /// All 65 536 time words. The fields are read with division rather
+    /// than the codec's masks: bits 0–4 are the word modulo 32, bits 5–10
+    /// the word divided by 32 modulo 64, and bits 11–15 the word divided
+    /// by 2048. A word is a time exactly when the halved second is at most
+    /// 29, the minute at most 59 and the hour at most 23, which leaves
+    /// 30 × 60 × 24 = 43 200 words; each of those decodes to its fields
+    /// and encodes back to itself, and every other word is refused.
+    #[test]
+    fn every_time_word_decodes_or_is_refused() {
+        let mut valid = 0;
+        for word in 0..=u16::MAX {
+            let halved = word % 32;
+            let minute = word / 32 % 64;
+            let hour = word / 2048;
+            if halved <= 29 && minute <= 59 && hour <= 23 {
+                let expected =
+                    CivilTime::hms(hour as u8, minute as u8, (halved * 2) as u8).expect("valid");
+                assert_eq!(decode_time(word), Ok(expected), "{word:#06x}");
+                assert_eq!(encode_time(expected), Ok(word), "{word:#06x}");
+                valid += 1;
+            } else {
+                assert_eq!(
+                    decode_time(word),
+                    Err(CalendarError::DayOutOfRange.into()),
+                    "{word:#06x}"
+                );
+            }
+        }
+        assert_eq!(valid, 43_200);
+    }
 }
