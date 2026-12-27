@@ -210,6 +210,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_century_year_2100_is_not_a_leap_year() {
+        assert_eq!(decode_date(120 << 9 | 2 << 5 | 28), Ok(day(2100, 2, 28)));
+        assert_eq!(
+            decode_date(120 << 9 | 2 << 5 | 29),
+            Err(CalendarError::DayOutOfRange.into())
+        );
+        assert_eq!(decode_date(120 << 9 | 3 << 5 | 1), Ok(day(2100, 3, 1)));
+    }
+
     /// All 46 751 days, in every build: each is a few shifts and masks, so
     /// the whole range costs less than a sample would save.
     #[test]
