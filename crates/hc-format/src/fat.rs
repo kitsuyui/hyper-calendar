@@ -235,6 +235,51 @@ mod tests {
         assert_eq!(count, 46_751);
     }
 
+    /// In the layout of `DosDateTimeToFileTime`, the valid words in numeric
+    /// order name consecutive Gregorian days. Count from the 1 979 complete
+    /// years before 1980, with 1 January 1 at RD 1.
+    #[test]
+    fn every_date_word_decodes_or_is_refused() {
+        let years = 1979;
+        let first = years * 365 + years / 4 - years / 100 + years / 400 + 1;
+        let mut valid = 0;
+        for word in 0..=u16::MAX {
+            let day = word % 32;
+            let month = word / 32 % 16;
+            let year = 1980 + word / 512;
+            let leap =
+                year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+            let last = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => {
+                    assert_eq!(
+                        decode_date(word),
+                        Err(CalendarError::MonthOutOfRange.into()),
+                        "{word:#06x}"
+                    );
+                    continue;
+                }
+            };
+            if (1..=last).contains(&day) {
+                let expected = Rd(first + valid);
+                assert_eq!(decode_date(word), Ok(expected), "{word:#06x}");
+                assert_eq!(encode_date(expected), Ok(word), "{word:#06x}");
+                valid += 1;
+            } else {
+                assert_eq!(
+                    decode_date(word),
+                    Err(CalendarError::DayOutOfRange.into()),
+                    "{word:#06x}"
+                );
+            }
+        }
+        // Of 32 multiples of four, only 2100 is a common year.
+        assert_eq!(valid, 128 * 365 + 31);
+    }
+
     /// All 65 536 time words. The fields are read with division rather
     /// than the codec's masks: bits 0–4 are the word modulo 32, bits 5–10
     /// the word divided by 32 modulo 64, and bits 11–15 the word divided
