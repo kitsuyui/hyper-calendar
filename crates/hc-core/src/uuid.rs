@@ -1,4 +1,7 @@
-//! The 60-bit timestamps of version 1 and version 6 UUIDs.
+//! Timestamps of version 1, 6 and 7 UUIDs.
+//!
+//! Use [`unix_from_v7`] to read Unix milliseconds directly from version 7.
+//! The 60-bit count and layouts below apply to versions 1 and 6.
 //!
 //! RFC 9562, *Universally Unique IDentifiers (UUIDs)*, May 2024, read
 //! 2026-09-26 (`rfc9562`), §5.1: a version 1 UUID carries "a 60-bit
@@ -165,6 +168,26 @@ pub fn decode(uuid: [u8; 16]) -> TimeResult<(TimeVersion, u64)> {
     }
 }
 
+/// The start of the Unix millisecond recorded in a version 7 UUID.
+///
+/// RFC 9562 §5.7 defines octets 0–5 as an unsigned big-endian count of
+/// milliseconds since the POSIX epoch. The generator may use `rand_a` and
+/// `rand_b` for randomness, a counter or extra precision. This function
+/// ignores both fields.
+///
+/// # Errors
+///
+/// [`TimeError::OutOfRange`] if the version is not 7 or the variant is
+/// not `0b10`.
+pub const fn unix_from_v7(uuid: [u8; 16]) -> TimeResult<UnixTime> {
+    if uuid[6] >> 4 != 7 || uuid[8] >> 6 != 0b10 {
+        return Err(TimeError::OutOfRange);
+    }
+    let [a, b, c, d, e, f, ..] = uuid;
+    let millis = i64::from_be_bytes([0, 0, a, b, c, d, e, f]);
+    Ok(UnixTime::from_millis(millis))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +246,51 @@ mod tests {
             Ok(uuid)
         );
         assert_eq!(decode(uuid), Ok((TimeVersion::V6, VECTOR_TIMESTAMP)));
+    }
+
+    /// RFC 9562 Appendix A.6 gives 1 645 557 742 000 Unix milliseconds.
+    #[test]
+    fn the_version_7_vector() {
+        let uuid = hex("017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
+        assert_eq!(unix_from_v7(uuid), Ok(UnixTime::from_seconds(VECTOR_UNIX)));
+        assert_eq!(decode(uuid), Err(TimeError::OutOfRange));
+    }
+
+    #[test]
+    fn version_7_spans_48_unsigned_bits() {
+        let first = hex("00000000-0000-7000-8000-000000000000");
+        let last = hex("FFFFFFFF-FFFF-7000-8000-000000000000");
+        assert_eq!(unix_from_v7(first), Ok(UnixTime::EPOCH));
+        // 2⁴⁸ − 1 milliseconds ends in a remainder of 655 milliseconds.
+        assert_eq!(
+            unix_from_v7(last),
+            UnixTime::new(281_474_976_710, 655_000_000_000_000_000)
+        );
+    }
+
+    #[test]
+    fn version_7_ignores_rand_a_and_rand_b() {
+        let one_ms = UnixTime::new(0, 1_000_000_000_000_000);
+        for uuid in [
+            hex("00000000-0001-7000-8000-000000000000"),
+            hex("00000000-0001-7FFF-BFFF-FFFFFFFFFFFF"),
+        ] {
+            assert_eq!(unix_from_v7(uuid), one_ms);
+        }
+    }
+
+    #[test]
+    fn version_7_requires_both_version_and_variant() {
+        let mut uuid = hex("017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
+        for version in 0..16 {
+            for variant in 0..4 {
+                uuid[6] = version << 4;
+                uuid[8] = variant << 6;
+                if version != 7 || variant != 0b10 {
+                    assert_eq!(unix_from_v7(uuid), Err(TimeError::OutOfRange));
+                }
+            }
+        }
     }
 
     #[test]

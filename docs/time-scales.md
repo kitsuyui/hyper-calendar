@@ -418,6 +418,8 @@ Counts that software writes from one of those epochs, each a label of
   against a reference time within 2³¹ s of it [rfc5905].
 - **UUID versions 1 and 6**, `hc-core::uuid`: the 60-bit count of 100 ns
   from `uuid-gregorian`, in both octet orders [rfc9562].
+- **UUID version 7**, `hc-core::uuid::unix_from_v7`: the 48-bit count of
+  Unix milliseconds, excluding leap seconds [rfc9562, §5.7].
 - **SAS and Stata datetimes**, `hc-core::sas_stata`: SAS seconds and
   Stata's `%tc` milliseconds from 1960, and Stata's `%tC`, which counts the
   leap seconds inserted since 1972 as UTC does and so reads the leap-second
