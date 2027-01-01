@@ -43,7 +43,7 @@ authority when a count here is out of date.
 Beyond those tables, the library carries:
 
 - UTC with its leap seconds, POSIX time, and timestamp formats such as TAI64,
-  NTP, UUID versions 1 and 6, FAT and GNSS week numbers.
+  NTP, UUID versions 1, 6 and 7, FAT and GNSS week numbers.
 - The 24 solar terms, the 72 pentads and the Japanese almanac annotations.
 - Time zones: fixed offsets, POSIX TZ strings and TZif files.
 - ISO 8601, RFC 3339 and RFC 5322 text, `strftime` patterns, and relative

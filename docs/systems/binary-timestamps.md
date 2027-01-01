@@ -1,4 +1,4 @@
-# Binary timestamps: NTP eras, UUID versions 1 and 6, FAT date words and .NET ticks
+# Binary timestamps: NTP eras, UUID versions 1, 6 and 7, FAT date words and .NET ticks
 
 Backs `hc-core::ntp`, `hc-core::uuid` with the epoch `uuid-gregorian`,
 `hc-core::dotnet` with the epoch `dotnet-ticks`, and `hc-format::fat`.
@@ -15,7 +15,8 @@ interesting part of each is what happens at the edge of the word.
   [rfc5905].
 - **UUIDs of versions 1 and 6** carry a 60-bit count of 100 ns intervals
   from the Gregorian reform, 15 October 1582, split across the first eight
-  octets in two different orders [rfc9562].
+  octets in two different orders. **Version 7** counts milliseconds from
+  the Unix epoch in the first six octets [rfc9562].
 - The **MS-DOS date and time words** of the FAT file system pack a local
   wall-clock reading into two 16-bit values, years from 1980 and seconds at
   two-second resolution [ms-dosdatetimetofiletime; ms-file-times].
@@ -52,12 +53,19 @@ Octet 8's top two bits are the variant, `0b10`. The count converts from
 POSIX time as the RFC's own pseudocode does it: nanoseconds / 100 +
 0x01B21DD213814000 (Appendix A).
 
-*Worked example.* RFC 9562's test vectors both carry 0x1EC9414C232AB00,
+*Worked example.* RFC 9562's version 1 and 6 vectors both carry 0x1EC9414C232AB00,
 Tuesday 22 February 2022 at 2:22:22 PM GMT−5, POSIX 1 645 557 742:
 1 645 557 742 × 10⁷ + 122 192 928 000 000 000 = 138 648 505 420 000 000.
 Version 1 is `C232AB00-9414-11EC-…`, the low word first and the high 12
 bits `1EC` after the version `1`; version 6 is `1EC9414C-232A-6B00-…`,
 the high 32 bits first and the low 12 bits `B00` after the version `6`.
+
+Version 7 records the same instant in `017F22E2-79B0-7CC3-98C4-DC0C0C07398F`
+[rfc9562, §5.7 and Appendix A.6]. Read octets 0–5 as an unsigned big-endian
+integer to get 0x017F22E279B0, or 1 645 557 742 000 Unix milliseconds.
+Octet 6 starts with the version nibble `7` and octet 8 with the variant
+`0b10`. The remaining 74 bits can include random data, a counter or a
+fraction of a millisecond. Their interpretation depends on the generator.
 
 **FAT.** The date word is the day of the month in bits 0–4, the month in
 5–8 and the year less 1980 in 9–15; the time word is the second divided by
@@ -106,6 +114,8 @@ between them.
   past 2⁶⁰ − 1; `encode` writes a version 1 or 6 UUID from a timestamp and
   the caller's clock sequence and node, and `decode` reads the version and
   timestamp, refusing any other version or variant.
+  For version 7 with variant `0b10`, `unix_from_v7` returns the start of
+  the recorded millisecond as `UnixTime`, ignoring `rand_a` and `rand_b`.
 - **`hc-core::dotnet`** and the epoch **`dotnet-ticks`**: `DotnetDateTime`,
   ticks 0 to `MAX_TICKS` with a `DateTimeKind`; `from_unix` and
   `from_utc_instant` make a `Utc` value, floored to 100 ns, and refuse a
@@ -143,6 +153,7 @@ between them.
 | The ±2³¹ s window at both ends | `the_window_is_half_an_era_each_side` | exact |
 | RFC 9562's timestamp and its POSIX second | `the_rfc_vector_timestamp_is_its_posix_second` | exact |
 | The version 1 and version 6 test vectors, both ways | `the_version_1_vector`, `the_version_6_vector` | exact |
+| The version 7 vector and both ends of its 48-bit range | `the_version_7_vector`, `version_7_spans_48_unsigned_bits` | exact |
 | The 60-bit field ends on 5236-03-31 21:21:00.6846975 UTC | `the_count_starts_on_15_october_1582_and_ends_in_60_bits` | exact |
 | FAT's fields in their bits, 1980 to 2107, invalid fields refused | `each_field_is_in_its_bits`, `the_years_run_from_1980_to_2107`, `fields_outside_their_range_are_refused` | exact |
 | Every FAT date from 1 January 1980 to 31 December 2107 round-trips | `every_day_from_1980_to_2107_round_trips` | all 46 751 days, in every build |
@@ -168,7 +179,7 @@ Two of the sources contradict themselves, and their errata decide:
 | --- | --- | --- |
 | [rfc5905] | The date and timestamp formats, eras, the 68-year window, Figure 4 | Yes, rfc-editor.org, 2026-09-26 |
 | [rfc5905-errata] | Errata 4025 and 6524 to Figure 4 | Yes, 2026-09-26 |
-| [rfc9562] | The UUID timestamp, both layouts, the test vectors | Yes, rfc-editor.org, 2026-09-26 |
+| [rfc9562] | UUID layouts and test vectors for versions 1, 6 and 7 | Yes, rfc-editor.org, 2026-09-26 and 2026-12-28 |
 | [rfc9562-errata] | Errata 7955 and 8288 | Yes, 2026-09-26 |
 | [ms-dosdatetimetofiletime] | The FAT date and time layouts | Yes, Microsoft Learn, 2026-09-26 |
 | [ms-file-times] | FAT's local time and two-second resolution | Yes, Microsoft Learn, 2026-09-26 |
@@ -189,7 +200,7 @@ library's `hc_epochs` list, `epoch::ALL` with each TAI reading and source
 (`epochs_lines` in `crates/hyper-calendar/src/time_lines.rs`), and
 `crates/hc-format/src/fat.rs`. Anchors:
 `figure_4_of_rfc_5905`, `the_version_1_vector`, `the_version_6_vector`,
-`each_field_is_in_its_bits`, `the_examples_on_microsofts_page`. The WebAssembly module's and the C library's
+`the_version_7_vector`, `each_field_is_in_its_bits`, `the_examples_on_microsofts_page`. The WebAssembly module's and the C library's
 `hc_uuid_timestamp`, `hc_uuid_timestamp_encode`, `hc_ntp_resolve`,
 `hc_ntp_encode`, `hc_fat_decode` and `hc_fat_encode` are
 `crates/hyper-calendar/src/time_lines.rs`, anchored to the same examples:
